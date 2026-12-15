@@ -26,16 +26,17 @@ This blueprint enables control of a dimmer on the Niko Digital Black screen by m
 
 Symmetric sync between two Niko Home Control virtual covers (test 1: dual virtual only; no HomeKit input).
 
-Either cover may lead. Open/close/stop are forwarded to the peer. Position (0–100%) is synced only after settle — not on every mid-transition % — so slow motors are not fought by echo updates. Expected peer updates after a write are ignored to suppress sync loops.
+Either cover may lead. Open/close/stop are forwarded to the peer. Position (0–100%) is synced only after settle — not on every mid-transition % — so slow motors are not fought by echo updates.
 
 Does **not** require the `is_moving` attribute (often missing on Niko virtual covers). Settle uses position quiet for the configured delay, plus leaving `opening`/`closing` when the integration provides those states. If `is_moving` is present, it is used only after an attribute-presence check.
 
 **Features:**
 - Two-way synchronization (either side may lead)
 - Forwards open/close/stop without mirroring intermediate positions
-- Settle-based final position sync (position stable for the settle delay; optional `opening`/`closing` / `is_moving` when available)
-- Echo/loop suppression via automation context checks and skip-when-already-matched
-- Inputs: two cover entities (`cover_a` / `cover_b`)
+- Settle-based final position sync (both sides must stay quiet for the settle delay before a write)
+- Position deadband (default 3%) so near-equal values do not call `set_cover_position`
+- Echo/loop suppression via automation context checks, deadband, and a post-write sync lock (`settle_delay` + `sync_lock_extra`) that drops peer settle/travel chatter
+- Inputs: two cover entities (`cover_a` / `cover_b`), settle delay, position deadband, sync lock extra
 
 ### UniFi Access
 
@@ -78,7 +79,9 @@ Alternatively, import directly using the repository URL.
 ### Niko Cover Sync
 - **Cover A**: First Niko virtual cover entity
 - **Cover B**: Second Niko virtual cover entity
-- **Settle delay**: Default 1.5 seconds (0.5–5s; wait after `current_position` stops changing before syncing final position). Increase if mid-travel position reports pause long enough to look settled.
+- **Settle delay**: Default 1.5 seconds (0.5–5s; wait after `current_position` stops changing, and debounce both covers before a settle write). Increase if mid-travel position reports pause long enough to look settled.
+- **Position deadband**: Default 3% (1–10); only sync when `|A−B|` exceeds this.
+- **Sync lock extra**: Default 2 seconds; after a settle write, ignore peer updates for `settle_delay + sync_lock_extra`.
 
 ### UniFi Access + Sonos Doorbell
 - **Doorbell event**: UniFi Access doorbell `event` entity
