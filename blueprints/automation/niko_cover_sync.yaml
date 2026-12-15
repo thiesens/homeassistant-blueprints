@@ -10,8 +10,10 @@ blueprint:
       (and/or leaving opening/closing). Does not require is_moving — Niko
       virtual covers often omit that attribute. If is_moving exists, it is
       used optionally after an attribute-presence check.
-    - Suppress echo loops: ignore state changes caused by this automation
-      and skip writes when the peer already matches.
+    - Suppress echo loops: ignore automation-context updates, require a
+      position deadband before set_cover_position, debounce until both sides
+      are quiet for settle_delay, then hold a sync lock (settle_delay +
+      sync_lock_extra) so the peer's settle/travel chatter is dropped.
   domain: automation
   author: thiesens
   source_url: https://github.com/thiesens/homeassistant-blueprints/blob/main/blueprints/automation/niko_cover_sync.yaml
@@ -34,14 +36,40 @@ blueprint:
       name: Settle delay
       description: >
         Seconds after current_position stops changing before syncing final
-        position to the peer. Also used as a short wait after leaving
-        opening/closing. Increase if mid-travel position reports pause long
-        enough to look settled.
+        position to the peer. Also used to debounce both covers before a
+        settle write, and as part of the post-write sync lock. Increase if
+        mid-travel position reports pause long enough to look settled.
       default: 1.5
       selector:
         number:
           min: 0.5
           max: 5
+          step: 0.5
+          unit_of_measurement: seconds
+    position_deadband:
+      name: Position deadband
+      description: >
+        Only call set_cover_position when the absolute position difference
+        exceeds this percent. Prevents ping-pong when both sides are already
+        effectively equal (rounding / reporting noise).
+      default: 3
+      selector:
+        number:
+          min: 1
+          max: 10
+          step: 1
+          unit_of_measurement: "%"
+    sync_lock_extra:
+      name: Sync lock extra
+      description: >
+        Extra seconds held after commanding the peer (on top of settle_delay)
+        so peer settle triggers and travel chatter are ignored. Total ignore
+        window after a settle write is settle_delay + sync_lock_extra.
+      default: 2
+      selector:
+        number:
+          min: 0.5
+          max: 10
           step: 0.5
           unit_of_measurement: seconds
 
@@ -50,6 +78,8 @@ variables:
   cover_a: !input cover_a
   cover_b: !input cover_b
   settle_delay: !input settle_delay
+  position_deadband: !input position_deadband
+  sync_lock_extra: !input sync_lock_extra
 
 trigger:
   # Prefer cover state for direction (opening/closing) when the integration provides it.
@@ -117,6 +147,8 @@ trigger:
 
 condition:
   # Echo / loop suppression: ignore updates caused by this automation.
+  # (Niko may still report later updates without this context — settle paths
+  # also use deadband + post-write sync lock below.)
   - condition: template
     value_template: >
       {{ trigger.to_state is not none
@@ -214,7 +246,8 @@ action:
             target:
               entity_id: "{{ peer }}"
 
-      # --- Settle: stop peer, then sync final position (not mid-transition %) ---
+      # --- Settle: debounce both sides, deadband write, then sync lock ---
+      # Leaving opening/closing (standard cover state machine).
       - conditions:
           - condition: template
             value_template: "{{ trigger.id in ['a_settle_state', 'b_settle_state'] }}"
@@ -230,20 +263,43 @@ action:
               - service: cover.stop_cover
                 target:
                   entity_id: "{{ peer }}"
-          - delay:
-              seconds: "{{ settle_delay }}"
+          # Debounce: do not write while either side is still changing within settle_delay.
           - variables:
-              final_pos: "{{ state_attr(source, 'current_position') }}"
-              peer_now: "{{ state_attr(peer, 'current_position') }}"
+              both_quiet: "false"
+          - repeat:
+              while:
+                - condition: template
+                  value_template: "{{ not (both_quiet | bool) and repeat.index <= 6 }}"
+              sequence:
+                - variables:
+                    s0: "{{ state_attr(source, 'current_position') }}"
+                    p0: "{{ state_attr(peer, 'current_position') }}"
+                - delay:
+                    seconds: "{{ settle_delay }}"
+                - variables:
+                    both_quiet: >-
+                      {{ s0 is not none and p0 is not none
+                         and state_attr(source, 'current_position') is not none
+                         and state_attr(peer, 'current_position') is not none
+                         and (state_attr(source, 'current_position') | int(0)) == (s0 | int(0))
+                         and (state_attr(peer, 'current_position') | int(0)) == (p0 | int(0)) }}
+          - condition: template
+            value_template: "{{ both_quiet | bool }}"
+          - variables:
+              final_pos: "{{ state_attr(source, 'current_position') | int(0) }}"
+              peer_now: "{{ state_attr(peer, 'current_position') | int(0) }}"
+          # Deadband: skip when already effectively equal (avoids set_position ping-pong).
           - condition: template
             value_template: >-
-              {{ final_pos is not none and peer_now is not none
-                 and (final_pos | int(0)) != (peer_now | int(0)) }}
+              {{ (final_pos - peer_now) | abs > (position_deadband | int(3)) }}
           - service: cover.set_cover_position
             target:
               entity_id: "{{ peer }}"
             data:
-              position: "{{ final_pos | int(0) }}"
+              position: "{{ final_pos }}"
+          # Sync lock: mode single drops peer settle / travel chatter during this window.
+          - delay:
+              seconds: "{{ (settle_delay | float) + (sync_lock_extra | float) }}"
 
       # Position already stable for settle_delay — primary settle path for Niko.
       # When motion signals exist, require source not moving; when unknown, quiet
@@ -261,15 +317,41 @@ action:
               - service: cover.stop_cover
                 target:
                   entity_id: "{{ peer }}"
+          # Debounce: confirm both positions stay quiet for settle_delay before writing.
+          - variables:
+              both_quiet: "false"
+          - repeat:
+              while:
+                - condition: template
+                  value_template: "{{ not (both_quiet | bool) and repeat.index <= 6 }}"
+              sequence:
+                - variables:
+                    s0: "{{ state_attr(source, 'current_position') }}"
+                    p0: "{{ state_attr(peer, 'current_position') }}"
+                - delay:
+                    seconds: "{{ settle_delay }}"
+                - variables:
+                    both_quiet: >-
+                      {{ s0 is not none and p0 is not none
+                         and state_attr(source, 'current_position') is not none
+                         and state_attr(peer, 'current_position') is not none
+                         and (state_attr(source, 'current_position') | int(0)) == (s0 | int(0))
+                         and (state_attr(peer, 'current_position') | int(0)) == (p0 | int(0)) }}
+          - condition: template
+            value_template: "{{ both_quiet | bool }}"
+          - variables:
+              final_pos: "{{ state_attr(source, 'current_position') | int(0) }}"
+              peer_now: "{{ state_attr(peer, 'current_position') | int(0) }}"
           - condition: template
             value_template: >-
-              {{ source_pos is not none and peer_pos is not none
-                 and (source_pos | int(0)) != (peer_pos | int(0)) }}
+              {{ (final_pos - peer_now) | abs > (position_deadband | int(3)) }}
           - service: cover.set_cover_position
             target:
               entity_id: "{{ peer }}"
             data:
-              position: "{{ source_pos | int(0) }}"
+              position: "{{ final_pos }}"
+          - delay:
+              seconds: "{{ (settle_delay | float) + (sync_lock_extra | float) }}"
 
 mode: single
 max_exceeded: silent
