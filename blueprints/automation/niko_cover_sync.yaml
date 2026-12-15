@@ -1,158 +1,278 @@
 blueprint:
-  name: Niko Cover Sync (Action-Based)
+  name: Niko Cover Sync (Dual Virtual)
   description: |
-    Sync a virtual cover in Niko Home Control with an actual cover device by forwarding open/close/stop actions.
-    When one cover receives a command, the action is forwarded to the other. When movement stops, positions are synced.
+    Symmetric open/close/stop and settle-based position sync between two
+    Niko Home Control virtual covers. Either cover may lead.
+
+    Design notes (test 1 — two virtuals only; no HomeKit):
+    - Forward open/close/stop; do not mirror every intermediate position %.
+    - Sync position only after settle (is_moving→false and/or position
+      stable for the settle delay) so mid-transition updates do not fight
+      slow motors.
+    - Suppress echo loops: ignore state changes caused by this automation
+      and skip writes when the peer already matches.
   domain: automation
   author: thiesens
   source_url: https://github.com/thiesens/homeassistant-blueprints/blob/main/blueprints/automation/niko_cover_sync.yaml
   input:
-    actual_cover:
-      name: Actual Cover Device
-      description: The physical cover device (e.g., Somfy, Velux window/blind)
+    cover_a:
+      name: Cover A
+      description: First Niko virtual cover. Either side may lead.
       selector:
         entity:
           domain: cover
           multiple: false
-    virtual_cover:
-      name: Virtual Niko Cover
-      description: The virtual cover device in Niko Home Control
+    cover_b:
+      name: Cover B
+      description: Second Niko virtual cover. Either side may lead.
       selector:
         entity:
           domain: cover
           multiple: false
-    position_sync_delay:
-      name: Position Sync Delay
-      description: Delay in seconds after movement stops before syncing final position
-      default: 1
+    settle_delay:
+      name: Settle delay
+      description: >
+        Seconds after movement stops (and after position stops changing)
+        before syncing final position to the peer. Increase if position
+        reports pause mid-travel long enough to look settled.
+      default: 1.5
       selector:
         number:
           min: 0.5
-          max: 3
+          max: 5
           step: 0.5
           unit_of_measurement: seconds
 
+# Map inputs into template variables (!input is not available inside templates).
+variables:
+  cover_a: !input cover_a
+  cover_b: !input cover_b
+  settle_delay: !input settle_delay
+
 trigger:
-  # Virtual cover position changes (opens/closes)
+  # Prefer cover state for direction (opening/closing) when the integration provides it.
   - platform: state
-    entity_id: !input virtual_cover
-    attribute: current_position
-    id: virtual_pos_change
+    entity_id: !input cover_a
+    to: opening
+    id: a_opening
+  - platform: state
+    entity_id: !input cover_a
+    to: closing
+    id: a_closing
+  - platform: state
+    entity_id: !input cover_b
+    to: opening
+    id: b_opening
+  - platform: state
+    entity_id: !input cover_b
+    to: closing
+    id: b_closing
 
-  # Virtual cover stops moving
+  # Fallback: position ticks while moving — used only to infer open vs close once,
+  # never to mirror intermediate % onto the peer.
   - platform: state
-    entity_id: !input virtual_cover
+    entity_id: !input cover_a
+    attribute: current_position
+    id: a_pos_change
+  - platform: state
+    entity_id: !input cover_b
+    attribute: current_position
+    id: b_pos_change
+
+  # Settle path 1: is_moving → false (integrations that expose this attribute).
+  - platform: state
+    entity_id: !input cover_a
     attribute: is_moving
     to: "false"
-    id: virtual_stopped
-
-  # Actual cover position changes (opens/closes)
+    id: a_settle_moving
   - platform: state
-    entity_id: !input actual_cover
-    attribute: current_position
-    id: actual_pos_change
-
-  # Actual cover stops moving
-  - platform: state
-    entity_id: !input actual_cover
+    entity_id: !input cover_b
     attribute: is_moving
     to: "false"
-    id: actual_stopped
+    id: b_settle_moving
 
-condition: []
+  # Settle path 2: left opening/closing (standard cover state machine).
+  - platform: state
+    entity_id: !input cover_a
+    from: opening
+    id: a_settle_state
+  - platform: state
+    entity_id: !input cover_a
+    from: closing
+    id: a_settle_state
+  - platform: state
+    entity_id: !input cover_b
+    from: opening
+    id: b_settle_state
+  - platform: state
+    entity_id: !input cover_b
+    from: closing
+    id: b_settle_state
+
+  # Settle path 3: current_position unchanged for settle_delay.
+  - platform: state
+    entity_id: !input cover_a
+    attribute: current_position
+    for:
+      seconds: !input settle_delay
+    id: a_settle_pos
+  - platform: state
+    entity_id: !input cover_b
+    attribute: current_position
+    for:
+      seconds: !input settle_delay
+    id: b_settle_pos
+
+condition:
+  # Echo / loop suppression: ignore updates caused by this automation.
+  - condition: template
+    value_template: >
+      {{ trigger.to_state is not none
+         and trigger.to_state.context.id != this.context.id
+         and (
+           trigger.to_state.context.parent_id is none
+           or trigger.to_state.context.parent_id != this.context.id
+         ) }}
 
 action:
+  - variables:
+      source: "{{ cover_a if trigger.id.startswith('a_') else cover_b }}"
+      peer: "{{ cover_b if trigger.id.startswith('a_') else cover_a }}"
+      source_moving: >-
+        {% set m = state_attr(source, 'is_moving') %}
+        {% if m is not none %}
+          {{ m in [true, 'true', 'on', 'True'] }}
+        {% else %}
+          {{ states(source) in ['opening', 'closing'] }}
+        {% endif %}
+      peer_moving: >-
+        {% set m = state_attr(peer, 'is_moving') %}
+        {% if m is not none %}
+          {{ m in [true, 'true', 'on', 'True'] }}
+        {% else %}
+          {{ states(peer) in ['opening', 'closing'] }}
+        {% endif %}
+      source_pos: "{{ state_attr(source, 'current_position') }}"
+      peer_pos: "{{ state_attr(peer, 'current_position') }}"
+      from_pos: "{{ trigger.from_state.attributes.get('current_position') if trigger.from_state is not none else none }}"
+      to_pos: "{{ trigger.to_state.attributes.get('current_position') if trigger.to_state is not none else none }}"
+
   - choose:
-      # Virtual cover is opening (position increased while moving)
+      # --- Open / close forwarding (not intermediate set_cover_position) ---
       - conditions:
           - condition: template
-            value_template: "{{ trigger.id == 'virtual_pos_change' }}"
+            value_template: "{{ trigger.id in ['a_opening', 'b_opening'] }}"
           - condition: template
-            value_template: "{{ state_attr(virtual_cover, 'is_moving') == true }}"
+            value_template: "{{ not peer_moving }}"
           - condition: template
-            value_template: "{{ trigger.to_state.state | int(0) > trigger.from_state.state | int(0) }}"
+            value_template: "{{ states(peer) != 'opening' }}"
         sequence:
-          - condition: template
-            value_template: "{{ state_attr(actual_cover, 'is_moving') != true }}"
           - service: cover.open_cover
             target:
-              entity_id: !input actual_cover
+              entity_id: "{{ peer }}"
 
-      # Virtual cover is closing (position decreased while moving)
       - conditions:
           - condition: template
-            value_template: "{{ trigger.id == 'virtual_pos_change' }}"
+            value_template: "{{ trigger.id in ['a_closing', 'b_closing'] }}"
           - condition: template
-            value_template: "{{ state_attr(virtual_cover, 'is_moving') == true }}"
+            value_template: "{{ not peer_moving }}"
           - condition: template
-            value_template: "{{ trigger.to_state.state | int(0) < trigger.from_state.state | int(0) }}"
+            value_template: "{{ states(peer) != 'closing' }}"
         sequence:
-          - condition: template
-            value_template: "{{ state_attr(actual_cover, 'is_moving') != true }}"
           - service: cover.close_cover
             target:
-              entity_id: !input actual_cover
+              entity_id: "{{ peer }}"
 
-      # Virtual cover stopped moving
+      # Position-tick fallback: infer direction once while source is moving.
       - conditions:
           - condition: template
-            value_template: "{{ trigger.id == 'virtual_stopped' }}"
+            value_template: "{{ trigger.id in ['a_pos_change', 'b_pos_change'] }}"
+          - condition: template
+            value_template: "{{ source_moving }}"
+          - condition: template
+            value_template: "{{ not peer_moving }}"
+          - condition: template
+            value_template: >-
+              {{ from_pos is not none and to_pos is not none
+                 and (to_pos | int(0)) > (from_pos | int(0)) }}
         sequence:
-          - service: cover.stop_cover
-            target:
-              entity_id: !input actual_cover
-          - delay:
-              seconds: !input position_sync_delay
-          - service: cover.set_cover_position
-            target:
-              entity_id: !input actual_cover
-            data:
-              position: "{{ state_attr(virtual_cover, 'current_position') | int(0) }}"
-
-      # Actual cover is opening (position increased while moving)
-      - conditions:
-          - condition: template
-            value_template: "{{ trigger.id == 'actual_pos_change' }}"
-          - condition: template
-            value_template: "{{ state_attr(actual_cover, 'is_moving') == true }}"
-          - condition: template
-            value_template: "{{ trigger.to_state.state | int(0) > trigger.from_state.state | int(0) }}"
-        sequence:
-          - condition: template
-            value_template: "{{ state_attr(virtual_cover, 'is_moving') != true }}"
           - service: cover.open_cover
             target:
-              entity_id: !input virtual_cover
+              entity_id: "{{ peer }}"
 
-      # Actual cover is closing (position decreased while moving)
       - conditions:
           - condition: template
-            value_template: "{{ trigger.id == 'actual_pos_change' }}"
+            value_template: "{{ trigger.id in ['a_pos_change', 'b_pos_change'] }}"
           - condition: template
-            value_template: "{{ state_attr(actual_cover, 'is_moving') == true }}"
+            value_template: "{{ source_moving }}"
           - condition: template
-            value_template: "{{ trigger.to_state.state | int(0) < trigger.from_state.state | int(0) }}"
+            value_template: "{{ not peer_moving }}"
+          - condition: template
+            value_template: >-
+              {{ from_pos is not none and to_pos is not none
+                 and (to_pos | int(0)) < (from_pos | int(0)) }}
         sequence:
-          - condition: template
-            value_template: "{{ state_attr(virtual_cover, 'is_moving') != true }}"
           - service: cover.close_cover
             target:
-              entity_id: !input virtual_cover
+              entity_id: "{{ peer }}"
 
-      # Actual cover stopped moving
+      # --- Settle: stop peer, then sync final position (not mid-transition %) ---
       - conditions:
           - condition: template
-            value_template: "{{ trigger.id == 'actual_stopped' }}"
+            value_template: >-
+              {{ trigger.id in [
+                   'a_settle_moving', 'b_settle_moving',
+                   'a_settle_state', 'b_settle_state'
+                 ] }}
+          # Skip direction reverses (opening→closing); only settle when motion ended.
+          - condition: template
+            value_template: "{{ not source_moving }}"
         sequence:
-          - service: cover.stop_cover
-            target:
-              entity_id: !input virtual_cover
+          - if:
+              - condition: template
+                value_template: "{{ peer_moving }}"
+            then:
+              - service: cover.stop_cover
+                target:
+                  entity_id: "{{ peer }}"
           - delay:
-              seconds: !input position_sync_delay
+              seconds: "{{ settle_delay }}"
+          - variables:
+              final_pos: "{{ state_attr(source, 'current_position') }}"
+              peer_now: "{{ state_attr(peer, 'current_position') }}"
+          - condition: template
+            value_template: >-
+              {{ final_pos is not none and peer_now is not none
+                 and (final_pos | int(0)) != (peer_now | int(0)) }}
           - service: cover.set_cover_position
             target:
-              entity_id: !input virtual_cover
+              entity_id: "{{ peer }}"
             data:
-              position: "{{ state_attr(actual_cover, 'current_position') | int(0) }}"
+              position: "{{ final_pos | int(0) }}"
+
+      # Position already stable for settle_delay — stop peer if needed, sync if drifted.
+      - conditions:
+          - condition: template
+            value_template: "{{ trigger.id in ['a_settle_pos', 'b_settle_pos'] }}"
+          - condition: template
+            value_template: "{{ not source_moving }}"
+        sequence:
+          - if:
+              - condition: template
+                value_template: "{{ peer_moving }}"
+            then:
+              - service: cover.stop_cover
+                target:
+                  entity_id: "{{ peer }}"
+          - condition: template
+            value_template: >-
+              {{ source_pos is not none and peer_pos is not none
+                 and (source_pos | int(0)) != (peer_pos | int(0)) }}
+          - service: cover.set_cover_position
+            target:
+              entity_id: "{{ peer }}"
+            data:
+              position: "{{ source_pos | int(0) }}"
 
 mode: single
+max_exceeded: silent

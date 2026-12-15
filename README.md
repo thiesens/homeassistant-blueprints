@@ -24,19 +24,16 @@ This blueprint enables control of a dimmer on the Niko Digital Black screen by m
 
 ##### Niko Cover Sync
 
-Synchronizes a virtual cover (blinds/shades) in Niko Home Control with an actual cover device (e.g., Somfy, Velux).
+Symmetric sync between two Niko Home Control virtual covers (test 1: dual virtual only; no HomeKit input).
 
-This blueprint solves the problem of controlling windows on the Niko Digital Black screen by maintaining sync between:
-- **Virtual cover**: Niko Home Control virtual cover entity
-- **Actual cover**: Physical window/blind device (e.g., Somfy, Velux)
-
-Control your windows via the Niko app/screen and the actual device will move. Control via Home Assistant or the integrated app and the Niko screen updates.
+Either cover may lead. Open/close/stop are forwarded to the peer. Position (0–100%) is synced only after settle — not on every mid-transition % — so slow motors are not fought by echo updates. Expected peer updates after a write are ignored to suppress sync loops.
 
 **Features:**
-- Two-way synchronization (bidirectional)
-- Forwards open/close/stop actions while a cover is moving
-- Syncs final position (0–100%) after movement stops, with a configurable delay
-- Works with any Home Assistant cover device
+- Two-way synchronization (either side may lead)
+- Forwards open/close/stop without mirroring intermediate positions
+- Settle-based final position sync (`is_moving`→false and/or position stable for the settle delay)
+- Echo/loop suppression via automation context checks and skip-when-already-matched
+- Inputs: two cover entities (`cover_a` / `cover_b`)
 
 ### UniFi Access
 
@@ -77,9 +74,9 @@ Alternatively, import directly using the repository URL.
 - **Sync Direction**: Choose two-way, virtual→physical, or physical→virtual
 
 ### Niko Cover Sync
-- **Actual Cover Device**: Select your Somfy/Velux or other physical cover
-- **Virtual Niko Cover**: Select your Niko virtual cover entity
-- **Position Sync Delay**: Default 1 second (0.5–3s; wait after movement stops before syncing final position)
+- **Cover A**: First Niko virtual cover entity
+- **Cover B**: Second Niko virtual cover entity
+- **Settle delay**: Default 1.5 seconds (0.5–5s; wait after movement/position settles before syncing final position). Increase if mid-travel position reports pause long enough to look settled.
 
 ### UniFi Access + Sonos Doorbell
 - **Doorbell event**: UniFi Access doorbell `event` entity
