@@ -20,8 +20,7 @@ This blueprint enables control of a dimmer on the Niko Digital Black screen by m
 
 **Features:**
 - Two-way or one-directional synchronization
-- Syncs brightness and color attributes
-- Configurable delay to prevent sync loops
+- Syncs brightness, color temperature, and HS color attributes
 
 ##### Niko Cover Sync
 
@@ -35,9 +34,30 @@ Control your windows via the Niko app/screen and the actual device will move. Co
 
 **Features:**
 - Two-way synchronization (bidirectional)
-- Syncs position (0-100%) and tilt position
-- Configurable delay to prevent sync loops
+- Forwards open/close/stop actions while a cover is moving
+- Syncs final position (0–100%) after movement stops, with a configurable delay
 - Works with any Home Assistant cover device
+
+### UniFi Access
+
+##### UniFi Access + Sonos Doorbell
+
+Announces a UniFi Access doorbell ring on one or more Sonos players until the door opens or a safety timeout is reached.
+
+Requires Home Assistant 2026.7.0 or newer and the official UniFi Access integration. A shared `input_boolean` acts as a global session lock so overlapping rings from other instances of this blueprint are ignored. Sonos playback and grouping are snapshotted before the announcement and restored when the session ends; optional other media players can be muted for the session.
+
+**Features:**
+- Chimes selected Sonos players until the door opens or `max_session` elapses
+- Global session lock across blueprint instances
+- Snapshot/restore of Sonos playback and grouping
+- Optional mute of other media players during the session
+- Configurable volume, sound file, repeat interval, and maximum session duration
+
+### Template / WIP
+
+##### Blueprint Template
+
+Scaffold for creating new automation blueprints (`template.yaml`). Not intended for end-user import; example inputs only.
 
 ## Installation
 
@@ -54,12 +74,23 @@ Alternatively, import directly using the repository URL.
 ### Niko Dimmer Sync
 - **Virtual Dimmer**: Select your Niko virtual dimmer entity
 - **Physical Dimmer**: Select your actual dimmer device
-- **Sync Direction**: Choose two-way or directional sync
+- **Sync Direction**: Choose two-way, virtual→physical, or physical→virtual
 
 ### Niko Cover Sync
 - **Actual Cover Device**: Select your Somfy/Velux or other physical cover
 - **Virtual Niko Cover**: Select your Niko virtual cover entity
-- **Sync Delay**: Default 1.5 seconds (adjust if needed)
+- **Position Sync Delay**: Default 1 second (0.5–3s; wait after movement stops before syncing final position)
+
+### UniFi Access + Sonos Doorbell
+- **Doorbell event**: UniFi Access doorbell `event` entity
+- **Door position sensor**: Binary sensor for the same door (session ends when it opens)
+- **Global doorbell session lock**: One shared `input_boolean` helper across all instances
+- **Sonos players**: One or more Sonos `media_player` entities to chime
+- **Sonos announcement volume**: Volume during the session (default 0.5)
+- **Other media players to mute**: Optional players muted for the session
+- **Doorbell sound**: Media content ID to play
+- **Chime repeat interval**: Wait between chimes (default 5 seconds)
+- **Maximum session duration**: Safety timeout (default 2 minutes)
 
 ## Usage
 
