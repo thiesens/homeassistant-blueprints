@@ -28,10 +28,12 @@ Symmetric sync between two Niko Home Control virtual covers (test 1: dual virtua
 
 Either cover may lead. Open/close/stop are forwarded to the peer. Position (0–100%) is synced only after settle — not on every mid-transition % — so slow motors are not fought by echo updates. Expected peer updates after a write are ignored to suppress sync loops.
 
+Does **not** require the `is_moving` attribute (often missing on Niko virtual covers). Settle uses position quiet for the configured delay, plus leaving `opening`/`closing` when the integration provides those states. If `is_moving` is present, it is used only after an attribute-presence check.
+
 **Features:**
 - Two-way synchronization (either side may lead)
 - Forwards open/close/stop without mirroring intermediate positions
-- Settle-based final position sync (`is_moving`→false and/or position stable for the settle delay)
+- Settle-based final position sync (position stable for the settle delay; optional `opening`/`closing` / `is_moving` when available)
 - Echo/loop suppression via automation context checks and skip-when-already-matched
 - Inputs: two cover entities (`cover_a` / `cover_b`)
 
@@ -76,7 +78,7 @@ Alternatively, import directly using the repository URL.
 ### Niko Cover Sync
 - **Cover A**: First Niko virtual cover entity
 - **Cover B**: Second Niko virtual cover entity
-- **Settle delay**: Default 1.5 seconds (0.5–5s; wait after movement/position settles before syncing final position). Increase if mid-travel position reports pause long enough to look settled.
+- **Settle delay**: Default 1.5 seconds (0.5–5s; wait after `current_position` stops changing before syncing final position). Increase if mid-travel position reports pause long enough to look settled.
 
 ### UniFi Access + Sonos Doorbell
 - **Doorbell event**: UniFi Access doorbell `event` entity
